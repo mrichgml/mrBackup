@@ -16,6 +16,7 @@
 //! with AES-256-GCM, so any corruption or tampering is detected on read.
 
 pub mod crypto;
+pub mod disk;
 pub mod index;
 mod io;
 pub mod pack;

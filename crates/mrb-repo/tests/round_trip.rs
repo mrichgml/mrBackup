@@ -206,3 +206,100 @@ fn interrupted_backup_is_reused() {
     let (_, new_blocks) = backup(&repo, &v, &|_| false);
     assert_eq!(new_blocks, 0);
 }
+
+/// A 4 MiB GPT disk with one partition at 1 MiB..3 MiB holding noise.
+fn gpt_disk() -> Vec<u8> {
+    let size = 4usize << 20;
+    let mut d = vec![0u8; size];
+    d[450] = 0xEE;
+    d[510] = 0x55;
+    d[511] = 0xAA;
+    let last = (size / 512 - 1) as u64;
+    let mut e = vec![0u8; 128 * 128];
+    e[0] = 0xA2;
+    e[16] = 0x11;
+    e[32..40].copy_from_slice(&2048u64.to_le_bytes());
+    e[40..48].copy_from_slice(&6143u64.to_le_bytes());
+    let mut h = vec![0u8; 512];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&1u64.to_le_bytes());
+    h[32..40].copy_from_slice(&last.to_le_bytes());
+    h[40..48].copy_from_slice(&34u64.to_le_bytes());
+    h[48..56].copy_from_slice(&(last - 33).to_le_bytes());
+    h[72..80].copy_from_slice(&2u64.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&mrb_repo::disk::crc32(&e).to_le_bytes());
+    let c = mrb_repo::disk::crc32(&h[..92]);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    d[512..1024].copy_from_slice(&h);
+    d[1024..1024 + e.len()].copy_from_slice(&e);
+    d[1 << 20..3 << 20].copy_from_slice(&noise(77, 2 << 20));
+    d
+}
+
+#[test]
+fn whole_disk_restores_to_a_larger_file() {
+    use mrb_repo::restore::{BlockReader, fix_partition_tables, read_range};
+    use mrb_repo::snapshot::{DiskLayout, PartitionInfo};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Arc::new(
+        Repository::init_with(
+            &tmp.path().join("repo"),
+            "pw",
+            KdfParams::new_insecure_for_tests().unwrap(),
+        )
+        .unwrap(),
+    );
+    let disk = gpt_disk();
+    // Store the partition table area, the partition, and the disk's last block.
+    let blocks = disk.len() / BS;
+    let (id, _) = backup(&repo, &disk, &|i| (48..blocks - 1).contains(&i));
+    let mut snap = Snapshot::find(&repo, &id).unwrap();
+    snap.info.source.kind = "disk".into();
+    snap.info.disk = Some(DiskLayout {
+        style: "GPT".into(),
+        size: disk.len() as u64,
+        sector_size: 512,
+        partitions: vec![PartitionInfo {
+            number: 1,
+            offset: 1 << 20,
+            length: 2 << 20,
+            method: "snapshot".into(),
+            ..Default::default()
+        }],
+        raw_ranges: vec![(0, 1 << 20), (3 << 20, 4 << 20)],
+    });
+
+    let reader = BlockReader::new(&repo).unwrap();
+    assert_eq!(
+        read_range(&reader, &snap, 1000, 70_000).unwrap(),
+        disk[1000..71_000]
+    );
+
+    let path = tmp.path().join("big.img");
+    let target_size = 8u64 << 20;
+    let t = FileTarget::create(&path, target_size).unwrap();
+    restore(&repo, &snap, &t, 2, &|_| {}).unwrap();
+    fix_partition_tables(&repo, &snap, &t, target_size, true).unwrap();
+    drop(t);
+    let out = std::fs::read(&path).unwrap();
+
+    // Partition data is unchanged; both GPT headers are valid for 8 MiB.
+    assert_eq!(out[1 << 20..3 << 20], disk[1 << 20..3 << 20]);
+    let last = target_size / 512 - 1;
+    for (at, my) in [(512usize, 1u64), (last as usize * 512, last)] {
+        let h = &out[at..at + 512];
+        assert_eq!(&h[..8], b"EFI PART");
+        assert_eq!(u64::from_le_bytes(h[24..32].try_into().unwrap()), my);
+        let mut hh = h[..92].to_vec();
+        hh[16..20].fill(0);
+        assert_eq!(
+            mrb_repo::disk::crc32(&hh),
+            u32::from_le_bytes(h[16..20].try_into().unwrap())
+        );
+    }
+    assert_ne!(out[1024 + 16], 0x11, "partition got a new GUID");
+}

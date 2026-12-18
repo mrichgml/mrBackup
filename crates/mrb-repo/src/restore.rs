@@ -60,6 +60,53 @@ impl<'a> BlockReader<'a> {
     }
 }
 
+/// The bytes of `snap` in `[offset, offset + len)`, with zeros where nothing
+/// was stored.
+pub fn read_range(
+    reader: &BlockReader,
+    snap: &Snapshot,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    let end = offset + len as u64;
+    let first = snap
+        .blocks
+        .partition_point(|b| b.offset + b.len as u64 <= offset);
+    for b in &snap.blocks[first..] {
+        if b.offset >= end {
+            break;
+        }
+        let data = reader.read(&b.id)?;
+        let (s, e) = (b.offset.max(offset), (b.offset + b.len as u64).min(end));
+        out[(s - offset) as usize..(e - offset) as usize]
+            .copy_from_slice(&data[(s - b.offset) as usize..(e - b.offset) as usize]);
+    }
+    Ok(out)
+}
+
+/// Writes the partition-table fixups for a whole-disk snapshot restored to a
+/// target of `target_size` bytes (see [`crate::disk::fixups`]).
+pub fn fix_partition_tables(
+    repo: &Repository,
+    snap: &Snapshot,
+    target: &dyn Target,
+    target_size: u64,
+    new_ids: bool,
+) -> Result<()> {
+    let Some(layout) = &snap.info.disk else {
+        return Ok(());
+    };
+    let reader = BlockReader::new(repo)?;
+    let sector = layout.sector_size as u64;
+    let head_len = crate::disk::head_len(sector).min(layout.size) as usize;
+    let head = read_range(&reader, snap, 0, head_len)?;
+    for (off, data) in crate::disk::fixups(&layout.style, &head, sector, target_size, new_ids)? {
+        target.write_at(&data, off)?;
+    }
+    Ok(())
+}
+
 /// Where restored data goes.
 pub trait Target: Sync {
     /// Writes `data` at byte `offset`. May be called from several threads.

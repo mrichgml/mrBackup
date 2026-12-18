@@ -25,6 +25,11 @@ pub struct Options {
     /// Skip the page, swap and hibernation files (stored as zeros).
     pub exclude_system_files: bool,
     pub limit: Option<u64>,
+    /// Only read `[start, end)` of the device (raw disk ranges).
+    pub start: u64,
+    pub end: Option<u64>,
+    /// Added to every offset handed to the sink (a partition's place on its disk).
+    pub sink_offset: u64,
 }
 
 impl Default for Options {
@@ -37,6 +42,9 @@ impl Default for Options {
             use_bitmap: true,
             exclude_system_files: true,
             limit: None,
+            start: 0,
+            end: None,
+            sink_offset: 0,
         }
     }
 }
@@ -102,6 +110,7 @@ struct Range {
 }
 
 fn plan(
+    start: u64,
     volume_bytes: u64,
     alloc: Option<&bitmap::Allocation>,
     excluded: &[(u64, u64)],
@@ -110,7 +119,7 @@ fn plan(
     let bs = opts.block_size;
     let mut ranges: Vec<Range> = Vec::new();
     let mut total = 0u64;
-    let mut off = 0u64;
+    let mut off = start;
     while off < volume_bytes {
         let end = (off + bs).min(volume_bytes);
         if alloc.is_none_or(|a| a.any_used(off, end)) {
@@ -165,6 +174,7 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
         block_size,
         read_size: opts.read_size.max(block_size),
         limit: opts.limit,
+        end: opts.end,
         ..*opts
     };
     let excluded = match &alloc {
@@ -178,7 +188,8 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
             human(volume_bytes - readable)
         );
     }
-    let (ranges, to_read) = plan(readable, alloc.as_ref(), &excluded, opts);
+    let stop = opts.end.map_or(readable, |e| e.min(readable));
+    let (ranges, to_read) = plan(opts.start, stop, alloc.as_ref(), &excluded, opts);
     let used_bytes = alloc.as_ref().map_or(volume_bytes, |a| {
         a.used_bytes() + volume_bytes.saturating_sub(a.base + a.total_clusters * a.cluster_size)
     });
@@ -212,6 +223,7 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
     let done = AtomicU64::new(0);
     let abort = AtomicBool::new(false);
     let excluded = &excluded;
+    let sink_offset = opts.sink_offset;
 
     let start = Instant::now();
     std::thread::scope(|s| -> Result<()> {
@@ -231,7 +243,7 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
                             data[(a - offset) as usize..(b - offset) as usize].fill(0);
                         }
                         for (i, chunk) in data.chunks(block_size as usize).enumerate() {
-                            sink(offset + i as u64 * block_size, chunk)?;
+                            sink(sink_offset + offset + i as u64 * block_size, chunk)?;
                         }
                         let _ = free_tx.send(job.buf);
                     }

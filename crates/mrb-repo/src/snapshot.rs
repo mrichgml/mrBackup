@@ -14,7 +14,7 @@ const RECORD: usize = 44;
 /// What was backed up.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Source {
-    /// "volume" for now; "disk" and "partition" later.
+    /// "volume" or "disk".
     pub kind: String,
     /// What the user named, e.g. `C:\`.
     pub name: String,
@@ -26,6 +26,39 @@ pub struct Source {
     pub size: u64,
     pub cluster_size: Option<u64>,
     /// Bytes the file system reported in use.
+    pub used: u64,
+}
+
+/// The layout of an imaged disk. Block offsets in a disk snapshot are offsets
+/// on the disk, so partitions sit where they were.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DiskLayout {
+    /// "GPT" or "MBR".
+    pub style: String,
+    pub size: u64,
+    pub sector_size: u32,
+    pub partitions: Vec<PartitionInfo>,
+    /// Ranges outside partitions copied sector by sector: the partition
+    /// tables, boot code, and the backup GPT at the end of the disk.
+    pub raw_ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PartitionInfo {
+    pub number: u32,
+    pub offset: u64,
+    pub length: u64,
+    /// "EFI System", "Basic data", "Windows Recovery", ...
+    pub kind: String,
+    /// GPT partition name.
+    pub name: String,
+    pub file_system: String,
+    pub label: String,
+    /// Drive letter or mount point at backup time, if any.
+    pub mount: String,
+    /// "snapshot" (read from VSS, free space skipped), "raw" (every sector)
+    /// or "skipped" (left out; restores as zeros).
+    pub method: String,
     pub used: u64,
 }
 
@@ -52,6 +85,9 @@ pub struct Info {
     #[serde(default)]
     pub excluded_bytes: u64,
     pub stats: Stats,
+    /// Set for whole-disk snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskLayout>,
 }
 
 /// One stored range. Ranges not listed were free space and restore as zeros.

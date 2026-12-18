@@ -1,7 +1,7 @@
 //! mrBackup command line.
 //!
-//! Phase 1: back up a volume from a VSS snapshot into an encrypted, deduplicated
-//! repository; list, verify and restore snapshots.
+//! Back up a volume or a whole disk from VSS snapshots into an encrypted,
+//! deduplicated repository; list, verify, restore and compare snapshots.
 
 #[cfg(windows)]
 mod win;
@@ -38,10 +38,13 @@ enum Cmd {
         #[command(flatten)]
         repo: RepoArg,
     },
-    /// Back up a volume (e.g. C:) from a VSS snapshot into the repository
+    /// Back up a volume (e.g. C:) or a whole disk (e.g. disk0) into the repository
     Backup {
-        /// Volume to back up, e.g. C: or \\?\Volume{...}\
+        /// Volume (C: or \\?\Volume{...}\) or whole disk (disk0, as `mrbackup disks` numbers them)
         volume: String,
+        /// Whole-disk backups: leave out this partition number (repeatable)
+        #[arg(long = "skip-partition")]
+        skip_partition: Vec<u32>,
         #[command(flatten)]
         repo: RepoArg,
         /// zstd level 1 to 19 (0 = store only)
@@ -69,18 +72,27 @@ enum Cmd {
         #[arg(long)]
         read_data: bool,
     },
-    /// Restore a snapshot to a raw image file, or over a whole volume
+    /// Restore a snapshot to an image file, over a volume, or over a whole disk
     Restore {
         /// Snapshot id (or a unique prefix), or "latest"
         snapshot: String,
         #[command(flatten)]
         repo: RepoArg,
-        /// An image file to create (e.g. D:\c.img), or a volume to OVERWRITE (e.g. F:)
+        /// An image file to create (D:\c.img; a whole disk can also go to D:\disk.vhd),
+        /// a volume to OVERWRITE (F:), or for whole-disk backups a disk to OVERWRITE (disk2)
         #[arg(long)]
         to: String,
-        /// For volume targets: repeat the target (e.g. F:) to skip the typed confirmation
+        /// Repeat the target (e.g. F: or disk2) to skip the typed confirmation
         #[arg(long)]
         confirm: Option<String>,
+        /// Whole-disk restores to a disk: give the disk and partitions new IDs
+        /// (default: keep them, so Windows still boots)
+        #[arg(long)]
+        new_ids: bool,
+        /// Whole-disk restores to a file: keep the original disk and partition IDs
+        /// (default: new IDs, so the file can be attached next to the original disk)
+        #[arg(long)]
+        keep_ids: bool,
         /// Restore threads (default: 4, or 1 when a hard disk is involved)
         #[arg(long)]
         threads: Option<usize>,
@@ -230,14 +242,60 @@ fn cmd_verify(repo: &Path, read_data: bool) -> Result<()> {
     }
 }
 
-/// Restores to an image file. Volume targets are handled in the Windows-only path.
-fn restore_to_file(r: &Repository, snap: &Snapshot, path: &Path, threads: usize) -> Result<()> {
+/// Restores to an image file. Volume and disk targets are handled in the
+/// Windows-only path. A whole-disk snapshot can go to a raw image or a fixed
+/// VHD, which Windows can attach in Disk Management.
+fn restore_to_file(
+    r: &Repository,
+    snap: &Snapshot,
+    path: &Path,
+    threads: usize,
+    keep_ids: bool,
+) -> Result<()> {
+    let vhd = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vhd"));
+    let size = snap.info.source.size;
+    if vhd {
+        let Some(d) = &snap.info.disk else {
+            bail!("only whole-disk backups can be restored to a .vhd file; use .img for a volume");
+        };
+        if d.sector_size != 512 {
+            bail!(
+                "this disk has {}-byte sectors, which a VHD file cannot hold; restore to .img instead",
+                d.sector_size
+            );
+        }
+        if size > mrb_repo::disk::VHD_MAX {
+            bail!(
+                "the disk is larger than a VHD file can hold (2040 GiB); restore to .img instead"
+            );
+        }
+    }
+    let file_size = size + if vhd { 512 } else { 0 };
     #[cfg(windows)]
-    let target = win::target::sparse_file(path, snap.info.source.size)?;
+    let target = win::target::sparse_file(path, file_size)?;
     #[cfg(not(windows))]
-    let target = mrb_repo::restore::FileTarget::create(path, snap.info.source.size)?;
+    let target = mrb_repo::restore::FileTarget::create(path, file_size)?;
     run_restore(r, snap, &target, threads)?;
+    if snap.info.disk.is_some() {
+        mrb_repo::restore::fix_partition_tables(r, snap, &target, size, !keep_ids)?;
+        if !keep_ids {
+            println!(
+                "The disk and its partitions got new IDs, so the copy can sit next to the original."
+            );
+        }
+    }
+    if vhd {
+        let footer = mrb_repo::disk::vhd_footer(size, mrb_repo::repo::now())?;
+        mrb_repo::restore::Target::write_at(&target, &footer, size)?;
+    }
     println!("Restored to {}", path.display());
+    if vhd {
+        println!(
+            "To look inside: Disk Management > Action > Attach VHD, tick \"Read-only\", pick this file."
+        );
+    }
     Ok(())
 }
 
@@ -274,6 +332,8 @@ fn cmd_compare(
 ) -> Result<()> {
     let path = if looks_like_volume(image) {
         format!(r"\\.\{}", image.trim_end_matches('\\'))
+    } else if let Some(n) = parse_disk(image) {
+        format!(r"\\.\PhysicalDrive{n}")
     } else {
         image.to_string()
     };
@@ -285,7 +345,16 @@ fn cmd_compare(
         human(total)
     );
     let t = std::time::Instant::now();
-    let rep = mrb_repo::restore::compare(r, snap, &f, threads, holes, &progress_printer(total))?;
+    let mut rep =
+        mrb_repo::restore::compare(r, snap, &f, threads, holes, &progress_printer(total))?;
+    // Partition-table areas of a disk are rewritten on restore (new size, new IDs).
+    let mut table_diffs = 0;
+    if let Some(d) = &snap.info.disk {
+        let before = rep.mismatches.len();
+        rep.mismatches
+            .retain(|&o| !d.raw_ranges.iter().any(|&(a, b)| o >= a && o < b));
+        table_diffs = before - rep.mismatches.len();
+    }
     eprintln!();
     println!(
         "Checked {} blocks ({}) in {:.1} s",
@@ -297,6 +366,11 @@ fn cmd_compare(
         println!(
             "Checked {} of free space reads as zeros",
             human(rep.holes_checked)
+        );
+    }
+    if table_diffs > 0 {
+        println!(
+            "Note: {table_diffs} blocks in the partition-table areas differ; expected when the restore gave the disk new IDs or a different size."
         );
     }
     if rep.ok() {
@@ -316,6 +390,15 @@ fn cmd_compare(
     )
 }
 
+/// `disk2`, `Disk 2`, `\\.\PhysicalDrive2` -> 2.
+fn parse_disk(spec: &str) -> Option<u32> {
+    let s = spec.trim().to_ascii_lowercase();
+    let rest = s
+        .strip_prefix(r"\\.\physicaldrive")
+        .or_else(|| s.strip_prefix("disk"))?;
+    rest.trim().parse().ok()
+}
+
 fn looks_like_volume(s: &str) -> bool {
     let b = s.as_bytes();
     (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -333,11 +416,12 @@ fn main() -> Result<()> {
             repo,
             to,
             threads,
+            keep_ids,
             ..
-        } if !looks_like_volume(&to) => {
+        } if !looks_like_volume(&to) && parse_disk(&to).is_none() => {
             let r = open_repo(&repo.repo)?;
             let snap = Snapshot::find(&r, &snapshot)?;
-            restore_to_file(&r, &snap, Path::new(&to), threads.unwrap_or(4))
+            restore_to_file(&r, &snap, Path::new(&to), threads.unwrap_or(4), keep_ids)
         }
         Cmd::Compare {
             snapshot,
@@ -366,12 +450,22 @@ fn main() -> Result<()> {
         Cmd::Volumes => volumes::print(&volumes::list()?),
         Cmd::Backup {
             volume,
+            skip_partition,
             repo,
             compression,
             include_system_files,
             readers,
             threads,
         } => {
+            let opts = reader::Options {
+                readers,
+                threads: threads.unwrap_or(reader::Options::default().threads),
+                exclude_system_files: !include_system_files,
+                ..Default::default()
+            };
+            if let Some(n) = parse_disk(&volume) {
+                return backup_disk(n, &skip_partition, &repo.repo, compression, &opts);
+            }
             let guid = volumes::resolve(&volume)?;
             let vol = volumes::describe(&guid)?;
             if volume_of(&repo.repo).is_some_and(|g| g.eq_ignore_ascii_case(&guid)) {
@@ -391,14 +485,8 @@ fn main() -> Result<()> {
                 vol.mount_points.first().unwrap_or(&guid)
             );
             let mut snap = vss::Snapshot::create(&guid)?;
-            let opts = reader::Options {
-                readers,
-                threads: threads.unwrap_or(reader::Options::default().threads),
-                exclude_system_files: !include_system_files,
-                ..Default::default()
-            };
             let refs = std::sync::Mutex::new(Vec::new());
-            let stats = reader::scan(&snap.device, &opts, &|offset, data| {
+            let stats = reader::scan(&snap.devices[0], &opts, &|offset, data| {
                 let id = writer.add(data)?;
                 refs.lock().unwrap().push(mrb_repo::snapshot::BlockRef {
                     offset,
@@ -439,6 +527,7 @@ fn main() -> Result<()> {
                         new_stored_bytes: ws.new_stored_bytes,
                         seconds: stats.elapsed.as_secs_f64(),
                     },
+                    disk: None,
                 },
                 blocks: refs.into_inner().unwrap(),
             };
@@ -491,10 +580,15 @@ fn main() -> Result<()> {
             to,
             confirm,
             threads,
+            new_ids,
+            keep_ids,
         } => {
             let r = open_repo(&repo.repo)?;
             let snap = Snapshot::find(&r, &snapshot)?;
             let threads = threads.unwrap_or_else(|| default_threads(&[&repo.repo, Path::new(&to)]));
+            if let Some(n) = parse_disk(&to) {
+                return restore_to_disk(&r, &snap, n, confirm, threads, new_ids, &repo.repo);
+            }
             if !looks_like_volume(&to) {
                 if let (Some(a), Some(b)) = (volume_of(&repo.repo), volume_of(Path::new(&to)))
                     && a.eq_ignore_ascii_case(&b)
@@ -503,7 +597,12 @@ fn main() -> Result<()> {
                         "Note: the image is going to the same drive as the backup; on a hard disk this is slow."
                     );
                 }
-                return restore_to_file(&r, &snap, Path::new(&to), threads);
+                return restore_to_file(&r, &snap, Path::new(&to), threads, keep_ids);
+            }
+            if snap.info.disk.is_some() {
+                bail!(
+                    "this is a whole-disk backup: restore it to a disk (--to disk2) or to a .vhd or .img file"
+                );
             }
             let guid = volumes::resolve(&to)?;
             if system_volume().is_some_and(|g| g.eq_ignore_ascii_case(&guid)) {
@@ -573,13 +672,13 @@ fn main() -> Result<()> {
             let t = std::time::Instant::now();
             let mut snap = vss::Snapshot::create(&guid)?;
             let snap_secs = t.elapsed().as_secs_f64();
-            eprintln!("Snapshot {:?} at {}", snap.snapshot_id, snap.device);
+            eprintln!("Snapshot at {}", snap.devices[0]);
             let opts = reader::Options {
                 readers,
                 limit: limit_gib.map(|g| g << 30),
                 ..Default::default()
             };
-            let stats = reader::scan(&snap.device, &opts, &|_, data| {
+            let stats = reader::scan(&snap.devices[0], &opts, &|_, data| {
                 std::hint::black_box(blake3::hash(data));
                 Ok(())
             })?;
@@ -614,6 +713,9 @@ fn volume_of(path: &Path) -> Option<String> {
 #[cfg(windows)]
 fn default_threads(paths: &[&Path]) -> usize {
     let hdd = paths.iter().any(|p| {
+        if let Some(n) = parse_disk(&p.to_string_lossy()) {
+            return win::volumes::seek_penalty(&win::diskbackup::device(n)).unwrap_or(false);
+        }
         let g = if looks_like_volume(&p.to_string_lossy()) {
             win::volumes::resolve(&p.to_string_lossy()).ok()
         } else {
@@ -634,4 +736,215 @@ fn default_threads(paths: &[&Path]) -> usize {
 fn system_volume() -> Option<String> {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     win::volumes::resolve(&drive).ok()
+}
+
+#[cfg(windows)]
+fn backup_disk(
+    n: u32,
+    skip: &[u32],
+    repo_path: &Path,
+    compression: i32,
+    opts: &win::reader::Options,
+) -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use win::{diskbackup, vss};
+
+    let repo_vol = volume_of(repo_path);
+    let mut plan = diskbackup::plan(n, skip, repo_vol.as_deref())?;
+    plan.print();
+    let r = Arc::new(open_repo(repo_path)?);
+    let writer = mrb_repo::writer::BlockWriter::new(
+        Arc::clone(&r),
+        mrb_repo::writer::Options {
+            compression_level: compression.clamp(0, 19),
+            ..Default::default()
+        },
+    )?;
+
+    let vols: Vec<String> = plan.parts.iter().filter_map(|p| p.volume.clone()).collect();
+    let mut snap = if vols.is_empty() {
+        None
+    } else {
+        eprintln!("Creating a snapshot of {} volume(s) ...", vols.len());
+        let names: Vec<&str> = vols.iter().map(|s| s.as_str()).collect();
+        Some(vss::Snapshot::create_set(&names)?)
+    };
+    let shadows: Vec<(String, String)> = match &snap {
+        Some(s) => vols
+            .iter()
+            .cloned()
+            .zip(s.devices.iter().cloned())
+            .collect(),
+        None => Vec::new(),
+    };
+    let refs = Mutex::new(Vec::new());
+    let stats = diskbackup::scan(
+        &mut plan,
+        &|v| {
+            shadows
+                .iter()
+                .find(|(g, _)| g.eq_ignore_ascii_case(v))
+                .map(|(_, d)| d.clone())
+        },
+        opts,
+        &|offset, data| {
+            let id = writer.add(data)?;
+            refs.lock().unwrap().push(mrb_repo::snapshot::BlockRef {
+                offset,
+                len: data.len() as u32,
+                id,
+            });
+            Ok(())
+        },
+    )?;
+    let ws = writer.finish()?;
+    if let Some(s) = snap.as_mut() {
+        s.complete()?;
+    }
+
+    let mut manifest = Snapshot {
+        info: mrb_repo::snapshot::Info {
+            id: String::new(),
+            time: mrb_repo::repo::now(),
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            tool_version: env!("CARGO_PKG_VERSION").into(),
+            source: mrb_repo::snapshot::Source {
+                kind: "disk".into(),
+                name: format!("Disk {n}"),
+                file_system: plan.disk.style.into(),
+                size: plan.disk.size,
+                used: stats.used_bytes,
+                ..Default::default()
+            },
+            block_size: stats.block_size as u32,
+            excluded_bytes: stats.excluded_bytes,
+            stats: mrb_repo::snapshot::Stats {
+                read_bytes: stats.read_bytes,
+                blocks: ws.blocks,
+                new_blocks: ws.new_blocks,
+                new_stored_bytes: ws.new_stored_bytes,
+                seconds: stats.elapsed.as_secs_f64(),
+            },
+            disk: Some(plan.layout()),
+        },
+        blocks: refs.into_inner().unwrap(),
+    };
+    let id = manifest.save(&r)?;
+    let secs = stats.elapsed.as_secs_f64();
+    println!();
+    println!("Snapshot         {id}");
+    println!(
+        "Disk             {} ({}, {}), {} used",
+        n,
+        human(plan.disk.size),
+        plan.disk.style,
+        human(stats.used_bytes)
+    );
+    println!(
+        "Excluded         {} (page, swap, hibernation files)",
+        human(stats.excluded_bytes)
+    );
+    println!(
+        "Read             {} in {secs:.1} s ({:.0} MB/s)",
+        human(stats.read_bytes),
+        stats.read_bytes as f64 / secs / 1e6
+    );
+    println!(
+        "New data         {} in {} new blocks",
+        human(ws.new_raw_bytes),
+        ws.new_blocks
+    );
+    println!(
+        "Stored           {} ({:.0}% of new data after compression and encryption)",
+        human(ws.new_stored_bytes),
+        100.0 * ws.new_stored_bytes as f64 / ws.new_raw_bytes.max(1) as f64
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restore_to_disk(
+    r: &Repository,
+    snap: &Snapshot,
+    n: u32,
+    confirm: Option<String>,
+    threads: usize,
+    new_ids: bool,
+    repo_path: &Path,
+) -> Result<()> {
+    let Some(layout) = &snap.info.disk else {
+        bail!(
+            "snapshot {} is a volume backup: restore it to a volume (--to F:) or an .img file",
+            snap.info.id
+        );
+    };
+    let vols = win::volumes::list()?;
+    let on_disk = |g: &str| {
+        vols.iter()
+            .any(|v| v.guid_path.eq_ignore_ascii_case(g) && v.extents.iter().any(|e| e.disk == n))
+    };
+    if system_volume().is_some_and(|g| on_disk(&g)) {
+        bail!("disk {n} holds the running Windows; restore it from the recovery USB stick instead");
+    }
+    if volume_of(repo_path).is_some_and(|g| on_disk(&g)) {
+        bail!("disk {n} holds the repository; it cannot be the restore target");
+    }
+    let Some(d) = win::disks::read_disk(n)? else {
+        bail!("there is no disk {n}; run `mrbackup disks` to see them");
+    };
+    if d.size < layout.size {
+        bail!(
+            "disk {n} is {} but the backup needs {}; pick a larger disk",
+            human(d.size),
+            human(layout.size)
+        );
+    }
+    if d.sector_size != layout.sector_size {
+        bail!(
+            "disk {n} has {}-byte sectors but the backup was made from a disk with {}-byte sectors; that is not supported yet",
+            d.sector_size,
+            layout.sector_size
+        );
+    }
+    println!("Disk {n} now:");
+    win::disks::print(&[d]);
+    println!(
+        "Snapshot {} of {} from {}:",
+        snap.info.id,
+        snap.info.source.name,
+        when(snap.info.time)
+    );
+    for p in &layout.partitions {
+        win::diskbackup::print_part(p);
+    }
+    println!("This will ERASE EVERYTHING on disk {n} and replace it with the snapshot above.");
+    let ok = match &confirm {
+        Some(c) => parse_disk(c) == Some(n),
+        None => {
+            eprint!("Type DISK {n} to continue: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            parse_disk(&line) == Some(n)
+        }
+    };
+    if !ok {
+        bail!("not confirmed; nothing was written");
+    }
+    let target = win::target::DiskTarget::open(n)?;
+    if target.size < layout.size || target.sector_size != layout.sector_size {
+        bail!("disk {n} changed while waiting for confirmation; nothing was written");
+    }
+    run_restore(r, snap, &target, threads)?;
+    mrb_repo::restore::fix_partition_tables(r, snap, &target, target.size, new_ids)?;
+    target.finish()?;
+    let extra = target.size - layout.size;
+    drop(target);
+    println!("Restored disk {n}.");
+    if extra > 0 {
+        println!(
+            "The disk is {} larger than the original; extend the last partition in Disk Management to use it.",
+            human(extra)
+        );
+    }
+    Ok(())
 }

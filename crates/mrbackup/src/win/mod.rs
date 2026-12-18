@@ -1,6 +1,7 @@
 //! Thin, Windows-only helpers shared by the spike's commands.
 
 pub mod bitmap;
+pub mod diskbackup;
 pub mod disks;
 pub mod exclude;
 pub mod reader;

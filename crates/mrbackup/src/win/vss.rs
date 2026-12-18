@@ -128,9 +128,9 @@ fn init_com() -> Result<()> {
 pub struct Snapshot {
     comps: Components,
     set_id: GUID,
-    pub snapshot_id: GUID,
+    /// One shadow device per volume, in the order given:
     /// `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`
-    pub device: String,
+    pub devices: Vec<String>,
     completed: bool,
 }
 
@@ -139,6 +139,12 @@ impl Snapshot {
     /// flush, so the result is application-consistent. Uses a COPY backup so other
     /// backup tools' log truncation and differential bases are left alone.
     pub fn create(volume: &str) -> Result<Snapshot> {
+        Self::create_set(&[volume])
+    }
+
+    /// Snapshots several volumes at the same instant (one snapshot set), so a
+    /// whole disk is captured consistently.
+    pub fn create_set(volumes: &[&str]) -> Result<Snapshot> {
         init_com()?;
 
         let dll = unsafe { LoadLibraryW(w!("vssapi.dll")) }.context("loading vssapi.dll")?;
@@ -162,7 +168,7 @@ impl Snapshot {
         hr.ok().context("CreateVssBackupComponents")?;
         let comps = Components(unsafe { IUnknown::from_raw(raw) });
 
-        let snap = (|| -> Result<(GUID, GUID)> {
+        let snap = (|| -> Result<(GUID, Vec<GUID>)> {
             unsafe {
                 let f: FnInitBackup = comps.slot(INITIALIZE_FOR_BACKUP);
                 f(comps.raw(), null_mut())
@@ -184,26 +190,32 @@ impl Snapshot {
             }
 
             let mut set_id = GUID::zeroed();
-            let mut snap_id = GUID::zeroed();
-            let vol = wide(volume);
+            let mut snap_ids = Vec::new();
             unsafe {
                 let f: FnStartSet = comps.slot(START_SNAPSHOT_SET);
                 f(comps.raw(), &mut set_id)
                     .ok()
                     .context("StartSnapshotSet")?;
-                let f: FnAddToSet = comps.slot(ADD_TO_SNAPSHOT_SET);
-                f(comps.raw(), vol.as_ptr(), GUID::zeroed(), &mut snap_id)
-                    .ok()
-                    .with_context(|| {
-                        format!("AddToSnapshotSet({volume}): is VSS supported on this volume?")
-                    })?;
+            }
+            for volume in volumes {
+                let vol = wide(volume);
+                let mut snap_id = GUID::zeroed();
+                unsafe {
+                    let f: FnAddToSet = comps.slot(ADD_TO_SNAPSHOT_SET);
+                    f(comps.raw(), vol.as_ptr(), GUID::zeroed(), &mut snap_id)
+                        .ok()
+                        .with_context(|| {
+                            format!("AddToSnapshotSet({volume}): is VSS supported on this volume?")
+                        })?;
+                }
+                snap_ids.push(snap_id);
             }
             comps.call_async(PREPARE_FOR_BACKUP, "PrepareForBackup")?;
             comps.call_async(DO_SNAPSHOT_SET, "DoSnapshotSet")?;
-            Ok((set_id, snap_id))
+            Ok((set_id, snap_ids))
         })();
 
-        let (set_id, snapshot_id) = match snap {
+        let (set_id, snapshot_ids) = match snap {
             Ok(ids) => ids,
             Err(e) => {
                 unsafe {
@@ -214,25 +226,28 @@ impl Snapshot {
             }
         };
 
-        let mut props = VSS_SNAPSHOT_PROP::default();
-        unsafe {
-            let f: FnGetProps = comps.slot(GET_SNAPSHOT_PROPERTIES);
-            f(comps.raw(), snapshot_id, &mut props)
-                .ok()
-                .context("GetSnapshotProperties")?;
-        }
-        let device = unsafe { from_wide_ptr(props.m_pwszSnapshotDeviceObject) };
-        if let Some(free) = free_props {
-            unsafe { free(&mut props) };
-        }
-
-        Ok(Snapshot {
+        // From here on, dropping `me` deletes the snapshot set if anything fails.
+        let mut me = Snapshot {
             comps,
             set_id,
-            snapshot_id,
-            device,
+            devices: Vec::new(),
             completed: false,
-        })
+        };
+        for id in snapshot_ids {
+            let mut props = VSS_SNAPSHOT_PROP::default();
+            unsafe {
+                let f: FnGetProps = me.comps.slot(GET_SNAPSHOT_PROPERTIES);
+                f(me.comps.raw(), id, &mut props)
+                    .ok()
+                    .context("GetSnapshotProperties")?;
+            }
+            me.devices
+                .push(unsafe { from_wide_ptr(props.m_pwszSnapshotDeviceObject) });
+            if let Some(free) = free_props {
+                unsafe { free(&mut props) };
+            }
+        }
+        Ok(me)
     }
 
     /// Tells writers the backup succeeded. Call after the data has been read.
