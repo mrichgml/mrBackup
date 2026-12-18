@@ -1,0 +1,28 @@
+[package]
+name = "imager-spike"
+version = "0.1.0"
+edition = "2024"
+description = "Phase 0 spike: VSS snapshot, NTFS bitmap and raw read throughput"
+publish = false
+
+[dependencies]
+anyhow = "1"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Vss",
+  "Win32_System_Com",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ioctl",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
