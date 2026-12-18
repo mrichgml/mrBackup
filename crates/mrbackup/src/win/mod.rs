@@ -2,13 +2,16 @@
 
 pub mod bitmap;
 pub mod disks;
+pub mod exclude;
 pub mod reader;
+pub mod target;
 pub mod volumes;
 pub mod vss;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, GENERIC_READ, HANDLE,
+    CloseHandle, E_ACCESSDENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, GENERIC_READ,
+    GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -69,11 +72,20 @@ pub fn is_access_denied(e: &windows::core::Error) -> bool {
 
 /// Opens a disk, volume or shadow-copy device read-only.
 pub fn open_device(path: &str, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<Handle> {
+    open_device_access(path, GENERIC_READ.0, flags)
+}
+
+/// Opens a disk or volume for reading and writing.
+pub fn open_device_rw(path: &str, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<Handle> {
+    open_device_access(path, GENERIC_READ.0 | GENERIC_WRITE.0, flags)
+}
+
+fn open_device_access(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<Handle> {
     let w = wide(path);
     let h = unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),
-            GENERIC_READ.0,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,

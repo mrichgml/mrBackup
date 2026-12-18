@@ -1,52 +1,59 @@
-//! Reads the used blocks of a volume (or snapshot) as fast as the disk allows,
-//! hashing every block on worker threads the way the real pipeline will.
+//! Reads the used blocks of a volume (normally a VSS snapshot) with several I/Os
+//! in flight, and hands each block to a sink on worker threads.
 
 use anyhow::{Context, Result, bail};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::Write;
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAGS_AND_ATTRIBUTES, ReadFile,
 };
-use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
-use windows::Win32::System::Ioctl::{
-    FSCTL_SET_SPARSE, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
-};
+use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::Ioctl::{GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO};
 
-use super::bitmap;
-use super::{human, ioctl_grow, open_device, read_struct};
+use super::{bitmap, exclude, human, ioctl_grow, open_device, read_struct};
 
 pub struct Options {
     pub block_size: u64,
     pub read_size: u64,
-    pub threads: usize,
     pub readers: usize,
+    pub threads: usize,
     pub use_bitmap: bool,
-    pub out: Option<PathBuf>,
-    pub manifest: Option<PathBuf>,
+    /// Skip the page, swap and hibernation files (stored as zeros).
+    pub exclude_system_files: bool,
     pub limit: Option<u64>,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            block_size: 1 << 20,
+            read_size: 8 << 20,
+            readers: 4,
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            use_bitmap: true,
+            exclude_system_files: true,
+            limit: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Stats {
     pub volume_bytes: u64,
     pub cluster_size: Option<u64>,
     pub used_bytes: u64,
+    pub excluded_bytes: u64,
     pub read_bytes: u64,
-    pub blocks: u64,
-    pub unique_blocks: u64,
+    pub block_size: u64,
     pub elapsed: Duration,
-    pub digest: blake3::Hash,
 }
+
+/// Called once per block, from several threads: `(offset, data)`.
+pub type Sink<'a> = dyn Fn(u64, &[u8]) -> Result<()> + Sync + 'a;
 
 /// Sector-aligned heap buffer, as FILE_FLAG_NO_BUFFERING requires.
 struct AlignedBuf {
@@ -67,9 +74,6 @@ impl AlignedBuf {
     fn as_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
-    fn as_ref(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
 }
 
 impl Drop for AlignedBuf {
@@ -83,24 +87,24 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// (offset, length, BLAKE3) for one block.
-type BlockHash = (u64, u32, [u8; 32]);
-
 struct Job {
     offset: u64,
     len: usize,
     buf: AlignedBuf,
 }
 
-/// A contiguous range of used blocks to read in one go.
+/// A contiguous run of blocks handled together: read from disk, or all zeros.
+#[derive(Debug, Clone, Copy)]
 struct Range {
     offset: u64,
     len: u64,
+    zero: bool,
 }
 
 fn plan(
     volume_bytes: u64,
     alloc: Option<&bitmap::Allocation>,
+    excluded: &[(u64, u64)],
     opts: &Options,
 ) -> (Vec<Range>, u64) {
     let bs = opts.block_size;
@@ -111,11 +115,24 @@ fn plan(
         let end = (off + bs).min(volume_bytes);
         if alloc.is_none_or(|a| a.any_used(off, end)) {
             let len = end - off;
+            let zero = exclude::covers(excluded, off, end);
             match ranges.last_mut() {
-                Some(r) if r.offset + r.len == off && r.len + len <= opts.read_size => r.len += len,
-                _ => ranges.push(Range { offset: off, len }),
+                Some(r)
+                    if r.zero == zero
+                        && r.offset + r.len == off
+                        && r.len + len <= opts.read_size =>
+                {
+                    r.len += len
+                }
+                _ => ranges.push(Range {
+                    offset: off,
+                    len,
+                    zero,
+                }),
             }
-            total += len;
+            if !zero {
+                total += len;
+            }
             if opts.limit.is_some_and(|l| total >= l) {
                 break;
             }
@@ -125,27 +142,7 @@ fn plan(
     (ranges, total)
 }
 
-fn create_sparse(path: &PathBuf, len: u64) -> Result<File> {
-    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut ret = 0u32;
-    unsafe {
-        DeviceIoControl(
-            HANDLE(f.as_raw_handle()),
-            FSCTL_SET_SPARSE,
-            None,
-            0,
-            None,
-            0,
-            Some(&mut ret),
-            None,
-        )
-    }
-    .context("marking output file sparse")?;
-    f.set_len(len)?;
-    Ok(f)
-}
-
-pub fn run(device: &str, opts: &Options) -> Result<Stats> {
+pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
     let meta = open_device(device, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     let len_info = ioctl_grow(&meta, IOCTL_DISK_GET_LENGTH_INFO, 64)?;
     let volume_bytes = unsafe { read_struct::<GET_LENGTH_INFORMATION>(&len_info, 0) }.Length as u64;
@@ -155,36 +152,32 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
     } else {
         None
     };
-    let mut opts_bs = opts.block_size;
-    if let Some(a) = &alloc {
-        opts_bs = opts_bs.max(a.cluster_size);
-    }
-    let opts = Options {
-        block_size: opts_bs,
-        read_size: opts.read_size.max(opts_bs),
-        ..clone_opts(opts)
+    let block_size = alloc
+        .as_ref()
+        .map_or(opts.block_size, |a| opts.block_size.max(a.cluster_size));
+    let opts = &Options {
+        block_size,
+        read_size: opts.read_size.max(block_size),
+        limit: opts.limit,
+        ..*opts
     };
-    let (ranges, to_read) = plan(volume_bytes, alloc.as_ref(), &opts);
+    let excluded = match &alloc {
+        Some(a) if opts.exclude_system_files => exclude::ranges(device, a.cluster_size)?,
+        _ => Vec::new(),
+    };
+    let (ranges, to_read) = plan(volume_bytes, alloc.as_ref(), &excluded, opts);
     let used_bytes = alloc.as_ref().map_or(volume_bytes, |a| a.used_bytes());
     match &alloc {
         Some(a) => eprintln!(
-            "NTFS: {} clusters of {} B, {} in use; reading {} in {} ranges",
-            a.total_clusters,
-            a.cluster_size,
+            "NTFS: {} in use of {} ({} B clusters); {} excluded (page/swap/hibernation files); reading {}",
             human(used_bytes),
+            human(volume_bytes),
+            a.cluster_size,
+            human(exclude::total(&excluded)),
             human(to_read),
-            ranges.len()
         ),
-        None => eprintln!(
-            "No NTFS bitmap: reading all {} sector by sector",
-            human(to_read)
-        ),
+        None => eprintln!("Not NTFS: reading all {} sector by sector", human(to_read)),
     }
-
-    let out = match &opts.out {
-        Some(p) => Some(Arc::new(create_sparse(p, volume_bytes)?)),
-        None => None,
-    };
 
     let threads = opts.threads.max(1);
     let readers = opts.readers.max(1);
@@ -199,39 +192,38 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
     let free_rx = Arc::new(Mutex::new(free_rx));
     let (job_tx, job_rx) = sync_channel::<Job>(pool_size);
     let job_rx = Arc::new(Mutex::new(job_rx));
-    let results: Arc<Mutex<Vec<BlockHash>>> = Arc::new(Mutex::new(Vec::new()));
     let next = AtomicUsize::new(0);
     let done = AtomicU64::new(0);
     let abort = AtomicBool::new(false);
+    let excluded = &excluded;
 
     let start = Instant::now();
-    let read_result = std::thread::scope(|s| -> Result<u64> {
+    std::thread::scope(|s| -> Result<()> {
         let mut workers = Vec::new();
         for _ in 0..threads {
             let job_rx = Arc::clone(&job_rx);
             let free_tx = free_tx.clone();
-            let results = Arc::clone(&results);
-            let out = out.clone();
-            let bs = opts.block_size as usize;
+            let abort = &abort;
             workers.push(s.spawn(move || -> Result<()> {
-                loop {
-                    let job = { job_rx.lock().unwrap().recv() };
-                    let Ok(job) = job else { return Ok(()) };
-                    let data = &job.buf.as_ref()[..job.len];
-                    let mut local = Vec::with_capacity(job.len / bs + 1);
-                    for (i, chunk) in data.chunks(bs).enumerate() {
-                        local.push((
-                            job.offset + (i * bs) as u64,
-                            chunk.len() as u32,
-                            *blake3::hash(chunk).as_bytes(),
-                        ));
+                let r = (|| -> Result<()> {
+                    loop {
+                        let job = { job_rx.lock().unwrap().recv() };
+                        let Ok(mut job) = job else { return Ok(()) };
+                        let (offset, len) = (job.offset, job.len);
+                        let data = &mut job.buf.as_mut()[..len];
+                        for (a, b) in exclude::overlaps(excluded, offset, offset + len as u64) {
+                            data[(a - offset) as usize..(b - offset) as usize].fill(0);
+                        }
+                        for (i, chunk) in data.chunks(block_size as usize).enumerate() {
+                            sink(offset + i as u64 * block_size, chunk)?;
+                        }
+                        let _ = free_tx.send(job.buf);
                     }
-                    if let Some(f) = &out {
-                        f.seek_write(data, job.offset).context("writing image")?;
-                    }
-                    results.lock().unwrap().extend(local);
-                    let _ = free_tx.send(job.buf);
+                })();
+                if r.is_err() {
+                    abort.store(true, Ordering::Relaxed);
                 }
+                r
             }));
         }
         drop(free_tx);
@@ -256,25 +248,29 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
                             return Ok(());
                         };
                         let buf = { free_rx.lock().unwrap().recv() };
-                        let mut buf = buf.context("buffer pool closed (a worker failed)")?;
+                        let Ok(mut buf) = buf else { return Ok(()) }; // workers stopped
                         let len = r.len as usize;
-                        let mut ov = OVERLAPPED::default();
-                        ov.Anonymous.Anonymous.Offset = r.offset as u32;
-                        ov.Anonymous.Anonymous.OffsetHigh = (r.offset >> 32) as u32;
-                        let mut got = 0u32;
-                        unsafe {
-                            ReadFile(
-                                dev.0,
-                                Some(&mut buf.as_mut()[..len]),
-                                Some(&mut got),
-                                Some(&mut ov),
-                            )
+                        if r.zero {
+                            buf.as_mut()[..len].fill(0);
+                        } else {
+                            let mut ov = OVERLAPPED::default();
+                            ov.Anonymous.Anonymous.Offset = r.offset as u32;
+                            ov.Anonymous.Anonymous.OffsetHigh = (r.offset >> 32) as u32;
+                            let mut got = 0u32;
+                            unsafe {
+                                ReadFile(
+                                    dev.0,
+                                    Some(&mut buf.as_mut()[..len]),
+                                    Some(&mut got),
+                                    Some(&mut ov),
+                                )
+                            }
+                            .with_context(|| format!("read {len} bytes at {}", r.offset))?;
+                            if got as usize != len {
+                                bail!("short read at {}: wanted {len}, got {got}", r.offset);
+                            }
+                            done.fetch_add(r.len, Ordering::Relaxed);
                         }
-                        .with_context(|| format!("read {len} bytes at {}", r.offset))?;
-                        if got as usize != len {
-                            bail!("short read at {}: wanted {len}, got {got}", r.offset);
-                        }
-                        done.fetch_add(r.len, Ordering::Relaxed);
                         if job_tx
                             .send(Job {
                                 offset: r.offset,
@@ -283,7 +279,7 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
                             })
                             .is_err()
                         {
-                            bail!("worker pool closed (a worker failed)");
+                            return Ok(()); // workers stopped; their error is reported
                         }
                     }
                 })();
@@ -311,6 +307,7 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
                 last = Instant::now();
             }
         }
+        eprintln!();
         let mut first_err = None;
         for h in reader_handles {
             if let Err(e) = h.join().expect("reader panicked") {
@@ -322,56 +319,16 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
                 first_err.get_or_insert(e);
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(done.load(Ordering::Relaxed)),
-        }
-    });
-    let read_bytes = read_result?;
-    let elapsed = start.elapsed();
-    eprintln!();
-
-    let mut entries = std::mem::take(&mut *results.lock().unwrap());
-    entries.sort_unstable_by_key(|e| e.0);
-    let mut hasher = blake3::Hasher::new();
-    let mut unique = HashSet::with_capacity(entries.len());
-    for (off, len, h) in &entries {
-        hasher.update(&off.to_le_bytes());
-        hasher.update(&len.to_le_bytes());
-        hasher.update(h);
-        unique.insert(*h);
-    }
-    if let Some(p) = &opts.manifest {
-        let mut f = std::io::BufWriter::new(
-            File::create(p).with_context(|| format!("creating {}", p.display()))?,
-        );
-        writeln!(f, "offset,length,blake3")?;
-        for (off, len, h) in &entries {
-            writeln!(f, "{off},{len},{}", blake3::Hash::from_bytes(*h).to_hex())?;
-        }
-    }
+        first_err.map_or(Ok(()), Err)
+    })?;
 
     Ok(Stats {
         volume_bytes,
         cluster_size: alloc.as_ref().map(|a| a.cluster_size),
         used_bytes,
-        read_bytes,
-        blocks: entries.len() as u64,
-        unique_blocks: unique.len() as u64,
-        elapsed,
-        digest: hasher.finalize(),
+        excluded_bytes: exclude::total(excluded),
+        read_bytes: done.load(Ordering::Relaxed),
+        block_size,
+        elapsed: start.elapsed(),
     })
-}
-
-fn clone_opts(o: &Options) -> Options {
-    Options {
-        block_size: o.block_size,
-        read_size: o.read_size,
-        threads: o.threads,
-        readers: o.readers,
-        use_bitmap: o.use_bitmap,
-        out: o.out.clone(),
-        manifest: o.manifest.clone(),
-        limit: o.limit,
-    }
 }

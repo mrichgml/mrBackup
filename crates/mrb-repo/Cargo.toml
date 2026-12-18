@@ -1,0 +1,20 @@
+[package]
+name = "mrb-repo"
+description = "mrBackup repository format: deduplicated, compressed, encrypted block storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+argon2 = "0.5"
+blake3 = "1.8"
+getrandom = "0.3"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
