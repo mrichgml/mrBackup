@@ -15,7 +15,7 @@ pub const FILES: [&str; 3] = ["pagefile.sys", "swapfile.sys", "hiberfil.sys"];
 
 /// Byte ranges `[start, end)` of the excluded files on `device`, sorted and merged.
 /// Files that do not exist (VSS may already have dropped them) are skipped.
-pub fn ranges(device: &str, cluster_size: u64) -> Result<Vec<(u64, u64)>> {
+pub fn ranges(device: &str, base: u64, cluster_size: u64) -> Result<Vec<(u64, u64)>> {
     let mut out = Vec::new();
     for name in FILES {
         let path = format!(r"{}\{name}", device.trim_end_matches('\\'));
@@ -38,16 +38,16 @@ pub fn ranges(device: &str, cluster_size: u64) -> Result<Vec<(u64, u64)>> {
                 Err(_) => break, // resident or empty file: nothing on disk to exclude
             };
             let head: RETRIEVAL_POINTERS_BUFFER = unsafe { read_struct(bytes, 0) };
-            let base = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
+            let ext_base = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
             let mut prev = head.StartingVcn;
             for i in 0..head.ExtentCount as usize {
-                let off = base + i * size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
+                let off = ext_base + i * size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
                 if off + size_of::<RETRIEVAL_POINTERS_BUFFER_0>() > n {
                     break;
                 }
                 let e: RETRIEVAL_POINTERS_BUFFER_0 = unsafe { read_struct(bytes, off) };
                 if e.Lcn >= 0 {
-                    let start = e.Lcn as u64 * cluster_size;
+                    let start = base + e.Lcn as u64 * cluster_size;
                     out.push((start, start + (e.NextVcn - prev) as u64 * cluster_size));
                 }
                 prev = e.NextVcn;

@@ -64,6 +64,7 @@ pub struct BlockWriter {
 
 impl BlockWriter {
     pub fn new(repo: Arc<Repository>, opts: Options) -> Result<Self> {
+        index::adopt_orphan_packs(&repo)?;
         let known: HashSet<BlockId> = index::load(&repo)?.into_keys().collect();
         let (tx, rx) = sync_channel::<Item>(64);
         let prepo = Arc::clone(&repo);

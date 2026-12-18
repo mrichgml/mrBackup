@@ -1,13 +1,14 @@
 //! Reads the used blocks of a volume (normally a VSS snapshot) with several I/Os
 //! in flight, and hands each block to a sink on worker threads.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::ERROR_HANDLE_EOF;
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAGS_AND_ATTRIBUTES, ReadFile,
 };
@@ -148,7 +149,13 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
     let volume_bytes = unsafe { read_struct::<GET_LENGTH_INFORMATION>(&len_info, 0) }.Length as u64;
 
     let alloc = if opts.use_bitmap {
-        bitmap::read(&meta)?
+        match bitmap::read(&meta, device, volume_bytes)? {
+            Ok(a) => Some(a),
+            Err(why) => {
+                eprintln!("Copying every sector: {why}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -162,21 +169,24 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
         ..*opts
     };
     let excluded = match &alloc {
-        Some(a) if opts.exclude_system_files => exclude::ranges(device, a.cluster_size)?,
+        Some(a) if opts.exclude_system_files => exclude::ranges(device, a.base, a.cluster_size)?,
         _ => Vec::new(),
     };
     let (ranges, to_read) = plan(volume_bytes, alloc.as_ref(), &excluded, opts);
-    let used_bytes = alloc.as_ref().map_or(volume_bytes, |a| a.used_bytes());
+    let used_bytes = alloc.as_ref().map_or(volume_bytes, |a| {
+        a.used_bytes() + volume_bytes.saturating_sub(a.base + a.total_clusters * a.cluster_size)
+    });
     match &alloc {
         Some(a) => eprintln!(
-            "NTFS: {} in use of {} ({} B clusters); {} excluded (page/swap/hibernation files); reading {}",
+            "{}: {} in use of {} ({} B clusters); {} excluded (page/swap/hibernation files); reading {}",
+            a.file_system,
             human(used_bytes),
             human(volume_bytes),
             a.cluster_size,
             human(exclude::total(&excluded)),
             human(to_read),
         ),
-        None => eprintln!("Not NTFS: reading all {} sector by sector", human(to_read)),
+        None => eprintln!("Reading all {} sector by sector", human(to_read)),
     }
 
     let threads = opts.threads.max(1);
@@ -253,22 +263,7 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
                         if r.zero {
                             buf.as_mut()[..len].fill(0);
                         } else {
-                            let mut ov = OVERLAPPED::default();
-                            ov.Anonymous.Anonymous.Offset = r.offset as u32;
-                            ov.Anonymous.Anonymous.OffsetHigh = (r.offset >> 32) as u32;
-                            let mut got = 0u32;
-                            unsafe {
-                                ReadFile(
-                                    dev.0,
-                                    Some(&mut buf.as_mut()[..len]),
-                                    Some(&mut got),
-                                    Some(&mut ov),
-                                )
-                            }
-                            .with_context(|| format!("read {len} bytes at {}", r.offset))?;
-                            if got as usize != len {
-                                bail!("short read at {}: wanted {len}, got {got}", r.offset);
-                            }
+                            read_range(&dev, &mut buf.as_mut()[..len], r.offset)?;
                             done.fetch_add(r.len, Ordering::Relaxed);
                         }
                         if job_tx
@@ -331,4 +326,49 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
         block_size,
         elapsed: start.elapsed(),
     })
+}
+
+/// Reads `buf.len()` bytes at `offset`. Some devices (notably shadow copies of
+/// non-NTFS volumes) end a little before the length they report; anything past
+/// the readable end is returned as zeros instead of failing the backup.
+fn read_range(dev: &super::Handle, buf: &mut [u8], offset: u64) -> Result<()> {
+    let read_at = |buf: &mut [u8], at: u64| -> windows::core::Result<u32> {
+        let mut ov = OVERLAPPED::default();
+        ov.Anonymous.Anonymous.Offset = at as u32;
+        ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+        let mut got = 0u32;
+        unsafe { ReadFile(dev.0, Some(buf), Some(&mut got), Some(&mut ov)) }?;
+        Ok(got)
+    };
+    let eof = super::hr_win32(ERROR_HANDLE_EOF.0);
+    match read_at(buf, offset) {
+        Ok(n) if n as usize == buf.len() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.code() == eof => {}
+        Err(e) => return Err(e).with_context(|| format!("read {} bytes at {offset}", buf.len())),
+    }
+    // Near the end: read sector by sector until the device stops, zero the rest.
+    const SECTOR: usize = 4096;
+    let mut done = 0;
+    while done < buf.len() {
+        let n = SECTOR.min(buf.len() - done);
+        match read_at(&mut buf[done..done + n], offset + done as u64) {
+            Ok(got) if got as usize == n => done += n,
+            Ok(_) => break,
+            Err(e) if e.code() == eof => break,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("read {n} bytes at {}", offset + done as u64));
+            }
+        }
+    }
+    if done < buf.len() {
+        eprintln!(
+            "\nNote: the device ends at {} bytes; treating the last {} B as zeros",
+            offset + done as u64,
+            buf.len() - done
+        );
+        buf[done..].fill(0);
+    }
+    Ok(())
 }

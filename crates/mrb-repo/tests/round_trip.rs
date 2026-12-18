@@ -156,3 +156,39 @@ fn backup_incremental_restore_verify() {
     let report = verify(&repo, true, &|_| {}).unwrap();
     assert!(!report.ok());
 }
+
+#[test]
+fn interrupted_backup_is_reused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let repo = Arc::new(
+        Repository::init_with(&root, "pw", KdfParams::new_insecure_for_tests().unwrap()).unwrap(),
+    );
+    let v = volume();
+
+    // Simulate a crash: blocks reach packs, but finish() never writes the index.
+    {
+        let w = BlockWriter::new(
+            Arc::clone(&repo),
+            Options {
+                compression_level: 1,
+                pack_size: 128 * 1024,
+            },
+        )
+        .unwrap();
+        for c in v.chunks(BS) {
+            w.add(c).unwrap();
+        }
+        drop(w);
+    }
+    assert!(
+        std::fs::read_dir(root.join("index"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // The next backup adopts those packs and stores nothing new.
+    let (_, new_blocks) = backup(&repo, &v, &|_| false);
+    assert_eq!(new_blocks, 0);
+}

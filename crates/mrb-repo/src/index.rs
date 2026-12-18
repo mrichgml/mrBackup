@@ -55,3 +55,37 @@ pub fn load(repo: &Repository) -> Result<Index> {
     }
     Ok(idx)
 }
+
+/// Indexes packs that no index file mentions, e.g. those left by a backup that
+/// was interrupted after writing them. Their blocks become usable for dedupe,
+/// so the next backup does not store them again. Returns the packs adopted.
+pub fn adopt_orphan_packs(repo: &Repository) -> Result<usize> {
+    let indexed: std::collections::HashSet<PackId> = load(repo)?.values().map(|l| l.pack).collect();
+    let mut entries = Vec::new();
+    let mut adopted = 0;
+    for (pack, path) in crate::pack::list_packs(repo)? {
+        if indexed.contains(&pack) {
+            continue;
+        }
+        // A pack without a readable trailer was cut off mid-write; leave it.
+        let Ok(toc) = crate::pack::read_trailer(repo, &path) else {
+            continue;
+        };
+        entries.extend(toc.into_iter().map(|(id, offset, len, raw_len)| {
+            (
+                id,
+                Location {
+                    pack,
+                    offset,
+                    len,
+                    raw_len,
+                },
+            )
+        }));
+        adopted += 1;
+    }
+    if !entries.is_empty() {
+        write(repo, &entries)?;
+    }
+    Ok(adopted)
+}
