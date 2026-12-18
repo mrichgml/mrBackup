@@ -48,6 +48,9 @@ enum Cmd {
         /// Size of each disk read in MiB
         #[arg(long, default_value_t = 8)]
         read_mib: u64,
+        /// Parallel disk reads in flight (NVMe needs several for full speed)
+        #[arg(long, default_value_t = 4)]
+        readers: usize,
         /// Hashing threads (default: number of CPUs)
         #[arg(long)]
         threads: Option<usize>,
@@ -99,6 +102,7 @@ fn main() -> anyhow::Result<()> {
             all,
             block_kib,
             read_mib,
+            readers,
             threads,
             out,
             manifest,
@@ -109,6 +113,7 @@ fn main() -> anyhow::Result<()> {
                 warn_if_same_volume(o, &guid);
             }
             let opts = reader::Options {
+                readers,
                 block_size: block_kib.max(4) * 1024,
                 read_size: read_mib.max(1) * 1024 * 1024,
                 threads: threads

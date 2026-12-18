@@ -19,6 +19,9 @@ use windows::core::{HRESULT, PCWSTR};
 /// Owned Win32 handle, closed on drop.
 pub struct Handle(pub HANDLE);
 
+// Win32 kernel handles may be used from any thread; each Handle is owned by one.
+unsafe impl Send for Handle {}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {

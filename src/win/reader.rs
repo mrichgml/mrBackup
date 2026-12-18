@@ -10,15 +10,15 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAGS_AND_ATTRIBUTES,
-    ReadFile, SetFilePointerEx,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAGS_AND_ATTRIBUTES, ReadFile,
 };
-use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows::Win32::System::Ioctl::{
     FSCTL_SET_SPARSE, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
 };
@@ -30,6 +30,7 @@ pub struct Options {
     pub block_size: u64,
     pub read_size: u64,
     pub threads: usize,
+    pub readers: usize,
     pub use_bitmap: bool,
     pub out: Option<PathBuf>,
     pub manifest: Option<PathBuf>,
@@ -185,9 +186,9 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
         None => None,
     };
 
-    let dev = open_device(device, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)?;
     let threads = opts.threads.max(1);
-    let pool_size = threads * 2 + 2;
+    let readers = opts.readers.max(1);
+    let pool_size = (threads + readers) * 2;
     let (free_tx, free_rx): (SyncSender<AlignedBuf>, Receiver<AlignedBuf>) =
         sync_channel(pool_size);
     for _ in 0..pool_size {
@@ -195,9 +196,13 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
             .send(AlignedBuf::new(opts.read_size as usize))
             .unwrap();
     }
+    let free_rx = Arc::new(Mutex::new(free_rx));
     let (job_tx, job_rx) = sync_channel::<Job>(pool_size);
     let job_rx = Arc::new(Mutex::new(job_rx));
     let results: Arc<Mutex<Vec<BlockHash>>> = Arc::new(Mutex::new(Vec::new()));
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let abort = AtomicBool::new(false);
 
     let start = Instant::now();
     let read_result = std::thread::scope(|s| -> Result<u64> {
@@ -231,51 +236,96 @@ pub fn run(device: &str, opts: &Options) -> Result<Stats> {
         }
         drop(free_tx);
 
-        let mut done = 0u64;
+        // Several readers keep more than one I/O in flight: NVMe drives only
+        // reach full speed with a queue depth above 1.
+        let mut reader_handles = Vec::new();
+        for _ in 0..readers {
+            let free_rx = Arc::clone(&free_rx);
+            let job_tx = job_tx.clone();
+            let (ranges, next, done, abort) = (&ranges, &next, &done, &abort);
+            let dev = open_device(device, FILE_FLAG_NO_BUFFERING)?;
+            reader_handles.push(s.spawn(move || -> Result<()> {
+                let dev = dev; // capture the whole owned Handle, not just its raw field
+                let result = (|| -> Result<()> {
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(r) = ranges.get(i) else {
+                            return Ok(());
+                        };
+                        let buf = { free_rx.lock().unwrap().recv() };
+                        let mut buf = buf.context("buffer pool closed (a worker failed)")?;
+                        let len = r.len as usize;
+                        let mut ov = OVERLAPPED::default();
+                        ov.Anonymous.Anonymous.Offset = r.offset as u32;
+                        ov.Anonymous.Anonymous.OffsetHigh = (r.offset >> 32) as u32;
+                        let mut got = 0u32;
+                        unsafe {
+                            ReadFile(
+                                dev.0,
+                                Some(&mut buf.as_mut()[..len]),
+                                Some(&mut got),
+                                Some(&mut ov),
+                            )
+                        }
+                        .with_context(|| format!("read {len} bytes at {}", r.offset))?;
+                        if got as usize != len {
+                            bail!("short read at {}: wanted {len}, got {got}", r.offset);
+                        }
+                        done.fetch_add(r.len, Ordering::Relaxed);
+                        if job_tx
+                            .send(Job {
+                                offset: r.offset,
+                                len,
+                                buf,
+                            })
+                            .is_err()
+                        {
+                            bail!("worker pool closed (a worker failed)");
+                        }
+                    }
+                })();
+                if result.is_err() {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                result
+            }));
+        }
+        drop(job_tx);
+
         let mut last = Instant::now();
-        for r in &ranges {
-            let mut buf = free_rx
-                .recv()
-                .context("buffer pool closed (a worker failed)")?;
-            let len = r.len as usize;
-            let mut got = 0u32;
-            unsafe {
-                SetFilePointerEx(dev.0, r.offset as i64, None, FILE_BEGIN)
-                    .with_context(|| format!("seek to {}", r.offset))?;
-                ReadFile(dev.0, Some(&mut buf.as_mut()[..len]), Some(&mut got), None)
-                    .with_context(|| format!("read {} bytes at {}", len, r.offset))?;
-            }
-            if got as usize != len {
-                bail!("short read at {}: wanted {len}, got {got}", r.offset);
-            }
-            done += r.len;
-            if job_tx
-                .send(Job {
-                    offset: r.offset,
-                    len,
-                    buf,
-                })
-                .is_err()
-            {
-                bail!("worker pool closed (a worker failed)");
-            }
+        while !reader_handles.iter().all(|h| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(100));
             if last.elapsed() >= Duration::from_secs(2) {
+                let d = done.load(Ordering::Relaxed);
                 let secs = start.elapsed().as_secs_f64();
                 eprint!(
                     "\r  {:>5.1}%  {} of {}  {:.0} MB/s   ",
-                    done as f64 * 100.0 / to_read.max(1) as f64,
-                    human(done),
+                    d as f64 * 100.0 / to_read.max(1) as f64,
+                    human(d),
                     human(to_read),
-                    done as f64 / secs / 1e6
+                    d as f64 / secs / 1e6
                 );
                 last = Instant::now();
             }
         }
-        drop(job_tx);
-        for w in workers {
-            w.join().expect("worker panicked")?;
+        let mut first_err = None;
+        for h in reader_handles {
+            if let Err(e) = h.join().expect("reader panicked") {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(done)
+        for w in workers {
+            if let Err(e) = w.join().expect("worker panicked") {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done.load(Ordering::Relaxed)),
+        }
     });
     let read_bytes = read_result?;
     let elapsed = start.elapsed();
@@ -318,6 +368,7 @@ fn clone_opts(o: &Options) -> Options {
         block_size: o.block_size,
         read_size: o.read_size,
         threads: o.threads,
+        readers: o.readers,
         use_bitmap: o.use_bitmap,
         out: o.out.clone(),
         manifest: o.manifest.clone(),
