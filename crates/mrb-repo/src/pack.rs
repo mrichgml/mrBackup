@@ -217,7 +217,9 @@ pub fn read_trailer(repo: &Repository, path: &Path) -> Result<Vec<(BlockId, u64,
         bail!("{}: corrupt trailer", path.display());
     }
     Ok(toc
-        .chunks_exact(TRAILER_RECORD)
+        .as_chunks::<TRAILER_RECORD>()
+        .0
+        .iter()
         .map(|r| {
             (
                 BlockId(r[..32].try_into().unwrap()),

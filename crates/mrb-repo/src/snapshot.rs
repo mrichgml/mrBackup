@@ -109,7 +109,9 @@ impl Snapshot {
         let mut info: Info = serde_json::from_slice(&buf[4..4 + jl])?;
         info.id = id.to_string();
         let blocks = buf[4 + jl..]
-            .chunks_exact(RECORD)
+            .as_chunks::<RECORD>()
+            .0
+            .iter()
             .map(|r| BlockRef {
                 offset: u64_at(r, 0),
                 len: u32_at(r, 8),

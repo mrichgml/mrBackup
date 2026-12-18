@@ -42,7 +42,7 @@ pub fn load(repo: &Repository) -> Result<Index> {
         if !buf.len().is_multiple_of(RECORD) {
             bail!("{}: corrupt index", p.display());
         }
-        for r in buf.chunks_exact(RECORD) {
+        for r in buf.as_chunks::<RECORD>().0.iter() {
             let id = BlockId(r[..32].try_into().unwrap());
             let loc = Location {
                 pack: PackId(r[32..64].try_into().unwrap()),
