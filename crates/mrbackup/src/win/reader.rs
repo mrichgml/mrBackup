@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::ERROR_HANDLE_EOF;
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAGS_AND_ATTRIBUTES, ReadFile,
 };
@@ -172,7 +171,14 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
         Some(a) if opts.exclude_system_files => exclude::ranges(device, a.base, a.cluster_size)?,
         _ => Vec::new(),
     };
-    let (ranges, to_read) = plan(volume_bytes, alloc.as_ref(), &excluded, opts);
+    let readable = readable_end(device, volume_bytes)?;
+    if readable < volume_bytes {
+        eprintln!(
+            "Note: the device reports {volume_bytes} bytes but can only be read up to {readable}; the last {} are left out",
+            human(volume_bytes - readable)
+        );
+    }
+    let (ranges, to_read) = plan(readable, alloc.as_ref(), &excluded, opts);
     let used_bytes = alloc.as_ref().map_or(volume_bytes, |a| {
         a.used_bytes() + volume_bytes.saturating_sub(a.base + a.total_clusters * a.cluster_size)
     });
@@ -328,47 +334,46 @@ pub fn scan(device: &str, opts: &Options, sink: &Sink) -> Result<Stats> {
     })
 }
 
-/// Reads `buf.len()` bytes at `offset`. Some devices (notably shadow copies of
-/// non-NTFS volumes) end a little before the length they report; anything past
-/// the readable end is returned as zeros instead of failing the backup.
+fn read_at(dev: &super::Handle, buf: &mut [u8], at: u64) -> windows::core::Result<u32> {
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = at as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+    let mut got = 0u32;
+    unsafe { ReadFile(dev.0, Some(buf), Some(&mut got), Some(&mut ov)) }?;
+    Ok(got)
+}
+
+/// Reads exactly `buf.len()` bytes at `offset`; anything less is an error.
 fn read_range(dev: &super::Handle, buf: &mut [u8], offset: u64) -> Result<()> {
-    let read_at = |buf: &mut [u8], at: u64| -> windows::core::Result<u32> {
-        let mut ov = OVERLAPPED::default();
-        ov.Anonymous.Anonymous.Offset = at as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
-        let mut got = 0u32;
-        unsafe { ReadFile(dev.0, Some(buf), Some(&mut got), Some(&mut ov)) }?;
-        Ok(got)
-    };
-    let eof = super::hr_win32(ERROR_HANDLE_EOF.0);
-    match read_at(buf, offset) {
-        Ok(n) if n as usize == buf.len() => return Ok(()),
-        Ok(_) => {}
-        Err(e) if e.code() == eof => {}
-        Err(e) => return Err(e).with_context(|| format!("read {} bytes at {offset}", buf.len())),
-    }
-    // Near the end: read sector by sector until the device stops, zero the rest.
-    const SECTOR: usize = 4096;
-    let mut done = 0;
-    while done < buf.len() {
-        let n = SECTOR.min(buf.len() - done);
-        match read_at(&mut buf[done..done + n], offset + done as u64) {
-            Ok(got) if got as usize == n => done += n,
-            Ok(_) => break,
-            Err(e) if e.code() == eof => break,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("read {n} bytes at {}", offset + done as u64));
-            }
-        }
-    }
-    if done < buf.len() {
-        eprintln!(
-            "\nNote: the device ends at {} bytes; treating the last {} B as zeros",
-            offset + done as u64,
-            buf.len() - done
-        );
-        buf[done..].fill(0);
+    let got = read_at(dev, buf, offset)
+        .with_context(|| format!("read {} bytes at {offset}", buf.len()))?;
+    if got as usize != buf.len() {
+        anyhow::bail!("short read at {offset}: wanted {}, got {got}", buf.len());
     }
     Ok(())
+}
+
+/// Where the device really stops being readable. Some devices (notably shadow
+/// copies of exFAT volumes) end a little before the length they report. Found
+/// once, by binary search in 4 KiB steps, so that every later read failure is
+/// a real error rather than something to paper over.
+fn readable_end(device: &str, reported: u64) -> Result<u64> {
+    const STEP: u64 = 4096;
+    let dev = open_device(device, FILE_FLAG_NO_BUFFERING)?;
+    let mut buf = AlignedBuf::new(STEP as usize);
+    let mut ok =
+        |sector: u64| read_at(&dev, buf.as_mut(), sector * STEP).is_ok_and(|n| n as u64 == STEP);
+    let last = reported / STEP; // sectors [0, last) are candidates
+    if last == 0 || ok(last - 1) {
+        return Ok(reported);
+    }
+    let (mut lo, mut hi) = (0u64, last - 1); // invariant: lo readable (or 0), hi not
+    if !ok(0) {
+        anyhow::bail!("{device} cannot be read at all");
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) { lo = mid } else { hi = mid }
+    }
+    Ok(hi * STEP)
 }
