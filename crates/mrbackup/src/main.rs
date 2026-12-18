@@ -113,6 +113,21 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Make the rescue USB stick from this PC's Windows Recovery Environment
+    Rescue {
+        /// USB disk to ERASE and make bootable, e.g. disk3 (see `mrbackup disks`)
+        #[arg(long, conflicts_with = "folder", required_unless_present = "folder")]
+        usb: Option<String>,
+        /// Instead, write the rescue files into this folder (to test, or to copy by hand)
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// Folder of extra drivers (.inf) to add, e.g. for storage or network
+        #[arg(long)]
+        drivers: Option<PathBuf>,
+        /// Repeat the disk (e.g. disk3) to skip the typed confirmation
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// List physical disks and their partition tables
     Disks,
     /// List volumes, file systems, drive letters and disk extents
@@ -447,6 +462,22 @@ fn main() -> Result<()> {
         Cmd::List { repo } => cmd_list(&repo.repo)?,
         Cmd::Verify { repo, read_data } => cmd_verify(&repo.repo, read_data)?,
         Cmd::Disks => win::disks::print(&win::disks::list()?),
+        Cmd::Rescue {
+            usb,
+            folder,
+            drivers,
+            confirm,
+        } => {
+            let dest = match (usb, folder) {
+                (Some(u), _) => match parse_disk(&u) {
+                    Some(n) => win::rescue::Dest::Usb(n),
+                    None => bail!("--usb takes a disk such as disk3 (see `mrbackup disks`)"),
+                },
+                (None, Some(f)) => win::rescue::Dest::Folder(f),
+                (None, None) => bail!("give --usb diskN or --folder PATH"),
+            };
+            win::rescue::build(dest, drivers.as_deref(), confirm.as_deref())?;
+        }
         Cmd::Volumes => volumes::print(&volumes::list()?),
         Cmd::Backup {
             volume,

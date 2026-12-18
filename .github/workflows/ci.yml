@@ -19,6 +19,14 @@ jobs:
       - run: cargo build --release
       - name: Smoke test (no admin needed)
         run: ./target/release/mrbackup.exe --help
+      - name: No Visual C++ runtime DLLs (the rescue stick has none)
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target/release/mrbackup.exe")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($dll in "VCRUNTIME140", "vcruntime140", "MSVCP140", "api-ms-win-crt") {
+            if ($text.Contains($dll)) { Write-Error "mrbackup.exe imports $dll"; exit 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: mrbackup-windows-x64

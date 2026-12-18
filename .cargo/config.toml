@@ -1,0 +1,4 @@
+# Link the C runtime statically so mrbackup.exe runs inside Windows PE and
+# Windows RE, which do not ship the Visual C++ runtime DLLs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

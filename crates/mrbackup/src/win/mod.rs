@@ -5,6 +5,7 @@ pub mod diskbackup;
 pub mod disks;
 pub mod exclude;
 pub mod reader;
+pub mod rescue;
 pub mod target;
 pub mod volumes;
 pub mod vss;

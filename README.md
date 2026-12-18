@@ -74,6 +74,12 @@ mrbackup compare latest --repo E:\mrBackup --image D:\c-restored.img
 mrbackup backup disk0 --repo E:\mrBackup
 mrbackup restore latest --repo E:\mrBackup --to D:\disk0.vhd   # attach in Disk Management
 mrbackup restore latest --repo E:\mrBackup --to disk2          # ERASES disk 2; asks you to type DISK 2
+
+# Rescue stick from this PC's own Windows RE (no ADK needed). ERASES the USB disk:
+# a 4 GiB FAT32 boot partition, the rest exFAT for backups. Boots into a console
+# with mrbackup ready for list / restore / compare.
+mrbackup rescue --usb disk3
+mrbackup rescue --folder D:\rescue-files                       # or just the files, to test
 ```
 
 Diagnostics: `mrbackup disks`, `mrbackup volumes`, `mrbackup bench C:`.
