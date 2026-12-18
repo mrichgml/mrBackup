@@ -167,3 +167,36 @@ pub fn print(vols: &[Volume]) {
         }
     }
 }
+
+/// Whether the disk under a volume is a spinning hard disk (has a seek penalty).
+/// `None` if Windows cannot tell.
+pub fn seek_penalty(guid_path: &str) -> Option<bool> {
+    use windows::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    let h = open_device(
+        guid_path.trim_end_matches('\\'),
+        FILE_FLAGS_AND_ATTRIBUTES(0),
+    )
+    .ok()?;
+    let q = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let input = unsafe {
+        std::slice::from_raw_parts(
+            (&q as *const STORAGE_PROPERTY_QUERY).cast::<u8>(),
+            size_of::<STORAGE_PROPERTY_QUERY>(),
+        )
+    };
+    let mut out = [0u8; 64];
+    match super::ioctl_raw(&h, IOCTL_STORAGE_QUERY_PROPERTY, Some(input), &mut out) {
+        Ok(super::Ioctl::Complete(n)) if n >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() => {
+            let d: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { read_struct(&out, 0) };
+            Some(d.IncursSeekPenalty != 0)
+        }
+        _ => None,
+    }
+}

@@ -81,9 +81,25 @@ enum Cmd {
         /// For volume targets: repeat the target (e.g. F:) to skip the typed confirmation
         #[arg(long)]
         confirm: Option<String>,
-        /// Restore threads
-        #[arg(long, default_value_t = 4)]
-        threads: usize,
+        /// Restore threads (default: 4, or 1 when a hard disk is involved)
+        #[arg(long)]
+        threads: Option<usize>,
+    },
+    /// Check a restored image (or volume) byte for byte against its snapshot
+    Compare {
+        /// Snapshot id (or a unique prefix), or "latest"
+        snapshot: String,
+        #[command(flatten)]
+        repo: RepoArg,
+        /// The restored image file, or a restored volume such as F:
+        #[arg(long)]
+        image: String,
+        /// Also check that free space reads as zeros (image files only; reads the whole file)
+        #[arg(long)]
+        holes: bool,
+        /// Read threads (default: 4, or 1 when a hard disk is involved)
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// List physical disks and their partition tables
     Disks,
@@ -249,6 +265,57 @@ fn run_restore(
     Ok(())
 }
 
+fn cmd_compare(
+    r: &Repository,
+    snap: &Snapshot,
+    image: &str,
+    holes: bool,
+    threads: usize,
+) -> Result<()> {
+    let path = if looks_like_volume(image) {
+        format!(r"\\.\{}", image.trim_end_matches('\\'))
+    } else {
+        image.to_string()
+    };
+    let f = std::fs::File::open(&path).map_err(|e| anyhow::anyhow!("opening {image}: {e}"))?;
+    let total: u64 = snap.blocks.iter().map(|b| b.len as u64).sum();
+    eprintln!(
+        "Comparing {image} with snapshot {} ({} of data) ...",
+        snap.info.id,
+        human(total)
+    );
+    let t = std::time::Instant::now();
+    let rep = mrb_repo::restore::compare(r, snap, &f, threads, holes, &progress_printer(total))?;
+    eprintln!();
+    println!(
+        "Checked {} blocks ({}) in {:.1} s",
+        rep.blocks,
+        human(rep.bytes),
+        t.elapsed().as_secs_f64()
+    );
+    if holes {
+        println!(
+            "Checked {} of free space reads as zeros",
+            human(rep.holes_checked)
+        );
+    }
+    if rep.ok() {
+        println!("Identical: the restore matches the snapshot.");
+        return Ok(());
+    }
+    for off in rep.mismatches.iter().take(20) {
+        println!("DIFFERENT: block at offset {off}");
+    }
+    for off in rep.nonzero_holes.iter().take(20) {
+        println!("DIFFERENT: free space at offset {off} is not zero");
+    }
+    bail!(
+        "{} blocks and {} free ranges differ",
+        rep.mismatches.len(),
+        rep.nonzero_holes.len()
+    )
+}
+
 fn looks_like_volume(s: &str) -> bool {
     let b = s.as_bytes();
     (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -270,7 +337,18 @@ fn main() -> Result<()> {
         } if !looks_like_volume(&to) => {
             let r = open_repo(&repo.repo)?;
             let snap = Snapshot::find(&r, &snapshot)?;
-            restore_to_file(&r, &snap, Path::new(&to), threads)
+            restore_to_file(&r, &snap, Path::new(&to), threads.unwrap_or(4))
+        }
+        Cmd::Compare {
+            snapshot,
+            repo,
+            image,
+            holes,
+            threads,
+        } => {
+            let r = open_repo(&repo.repo)?;
+            let snap = Snapshot::find(&r, &snapshot)?;
+            cmd_compare(&r, &snap, &image, holes, threads.unwrap_or(4))
         }
         _ => bail!("this command needs Windows"),
     }
@@ -394,6 +472,19 @@ fn main() -> Result<()> {
                 100.0 * ws.new_stored_bytes as f64 / ws.new_raw_bytes.max(1) as f64
             );
         }
+        Cmd::Compare {
+            snapshot,
+            repo,
+            image,
+            holes,
+            threads,
+        } => {
+            let r = open_repo(&repo.repo)?;
+            let snap = Snapshot::find(&r, &snapshot)?;
+            let threads =
+                threads.unwrap_or_else(|| default_threads(&[&repo.repo, Path::new(&image)]));
+            cmd_compare(&r, &snap, &image, holes, threads)?;
+        }
         Cmd::Restore {
             snapshot,
             repo,
@@ -403,7 +494,15 @@ fn main() -> Result<()> {
         } => {
             let r = open_repo(&repo.repo)?;
             let snap = Snapshot::find(&r, &snapshot)?;
+            let threads = threads.unwrap_or_else(|| default_threads(&[&repo.repo, Path::new(&to)]));
             if !looks_like_volume(&to) {
+                if let (Some(a), Some(b)) = (volume_of(&repo.repo), volume_of(Path::new(&to)))
+                    && a.eq_ignore_ascii_case(&b)
+                {
+                    eprintln!(
+                        "Note: the image is going to the same drive as the backup; on a hard disk this is slow."
+                    );
+                }
                 return restore_to_file(&r, &snap, Path::new(&to), threads);
             }
             let guid = volumes::resolve(&to)?;
@@ -508,6 +607,27 @@ fn volume_of(path: &Path) -> Option<String> {
         return None;
     };
     win::volumes::resolve(p.as_os_str().to_str()?).ok()
+}
+
+/// 4 threads on SSDs; 1 if any of the paths is on a hard disk, where parallel
+/// I/O only makes the heads seek back and forth.
+#[cfg(windows)]
+fn default_threads(paths: &[&Path]) -> usize {
+    let hdd = paths.iter().any(|p| {
+        let g = if looks_like_volume(&p.to_string_lossy()) {
+            win::volumes::resolve(&p.to_string_lossy()).ok()
+        } else {
+            volume_of(p)
+        };
+        g.and_then(|g| win::volumes::seek_penalty(&g))
+            .unwrap_or(false)
+    });
+    if hdd {
+        eprintln!("A hard disk is involved: using 1 thread (override with --threads).");
+        1
+    } else {
+        4
+    }
 }
 
 #[cfg(windows)]

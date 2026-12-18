@@ -138,6 +138,20 @@ fn backup_incremental_restore_verify() {
     assert!(Repository::open(&root, "wrong").is_err());
     assert_eq!(restore_to_vec(&repo, &s1, tmp.path()), v1);
     assert_eq!(restore_to_vec(&repo, &s2, tmp.path()), v2);
+
+    // compare: the restored image matches; a changed byte is found.
+    let img = tmp.path().join(format!("{s2}.img"));
+    let snap2 = Snapshot::find(&repo, &s2).unwrap();
+    let f = std::fs::File::open(&img).unwrap();
+    let rep = mrb_repo::restore::compare(&repo, &snap2, &f, 3, true, &|_| {}).unwrap();
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.blocks, 39);
+    let mut bytes = std::fs::read(&img).unwrap();
+    bytes[7 * BS + 3] ^= 1;
+    std::fs::write(&img, &bytes).unwrap();
+    let f = std::fs::File::open(&img).unwrap();
+    let rep = mrb_repo::restore::compare(&repo, &snap2, &f, 3, false, &|_| {}).unwrap();
+    assert_eq!(rep.mismatches, vec![(7 * BS) as u64]);
     assert_eq!(Snapshot::list(&repo).unwrap().len(), 2);
 
     let report = verify(&repo, true, &|_| {}).unwrap();

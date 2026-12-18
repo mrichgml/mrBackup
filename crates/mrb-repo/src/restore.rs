@@ -190,3 +190,83 @@ impl Target for FileTarget {
         Ok(write_all_at(&self.0, data, offset)?)
     }
 }
+
+#[derive(Debug, Default, Clone)]
+pub struct CompareReport {
+    pub blocks: u64,
+    pub bytes: u64,
+    /// Offsets of stored blocks whose content on the target differs.
+    pub mismatches: Vec<u64>,
+    /// Bytes of free space (not stored) checked to be zero, if requested.
+    pub holes_checked: u64,
+    /// Offsets of free-space ranges that were not all zeros.
+    pub nonzero_holes: Vec<u64>,
+}
+
+impl CompareReport {
+    pub fn ok(&self) -> bool {
+        self.mismatches.is_empty() && self.nonzero_holes.is_empty()
+    }
+}
+
+/// Re-reads a restored image (or volume) and checks every stored block against
+/// the snapshot by recomputing its id. With `check_holes`, also checks that the
+/// free space between blocks reads as zeros (only meaningful for image files).
+pub fn compare(
+    repo: &Repository,
+    snap: &Snapshot,
+    image: &File,
+    threads: usize,
+    check_holes: bool,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Result<CompareReport> {
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let report = Mutex::new(CompareReport::default());
+    let size = snap.info.source.size;
+    std::thread::scope(|s| -> Result<()> {
+        let mut hs = Vec::new();
+        for _ in 0..threads.max(1) {
+            hs.push(s.spawn(|| -> Result<()> {
+                let mut buf = vec![0u8; snap.info.block_size.max(1) as usize];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(b) = snap.blocks.get(i) else {
+                        return Ok(());
+                    };
+                    let data = &mut buf[..b.len as usize];
+                    read_exact_at(image, data, b.offset)
+                        .with_context(|| format!("reading the image at {}", b.offset))?;
+                    if repo.keys().block_id(data) != b.id {
+                        report.lock().unwrap().mismatches.push(b.offset);
+                    }
+                    if check_holes {
+                        let start = b.offset + b.len as u64;
+                        let end = snap.blocks.get(i + 1).map_or(size, |n| n.offset);
+                        let mut off = start;
+                        while off < end {
+                            let n = ((end - off) as usize).min(buf.len());
+                            read_exact_at(image, &mut buf[..n], off)?;
+                            if buf[..n].iter().any(|&x| x != 0) {
+                                report.lock().unwrap().nonzero_holes.push(off);
+                                break;
+                            }
+                            off += n as u64;
+                        }
+                        report.lock().unwrap().holes_checked += off - start;
+                    }
+                    progress(done.fetch_add(b.len as u64, Ordering::Relaxed) + b.len as u64);
+                }
+            }));
+        }
+        for h in hs {
+            h.join().map_err(|_| anyhow!("compare worker panicked"))??;
+        }
+        Ok(())
+    })?;
+    let mut r = report.into_inner().unwrap();
+    r.blocks = snap.blocks.len() as u64;
+    r.bytes = done.load(Ordering::Relaxed);
+    r.mismatches.sort_unstable();
+    Ok(r)
+}
